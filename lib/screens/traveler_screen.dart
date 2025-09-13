@@ -19,6 +19,7 @@ class _TravelerScreenState extends State<TravelerScreen> {
   final _fromCity = TextEditingController();
   final _toCity = TextEditingController();
   final _capacity = TextEditingController();
+  final _phone = TextEditingController(); // Added phone controller
   DateTime? _date;
   String? _mode;
 
@@ -27,6 +28,7 @@ class _TravelerScreenState extends State<TravelerScreen> {
     _fromCity.dispose();
     _toCity.dispose();
     _capacity.dispose();
+    _phone.dispose(); // Disposed phone controller
     super.dispose();
   }
 
@@ -65,6 +67,7 @@ class _TravelerScreenState extends State<TravelerScreen> {
                         children: [
                           _buildTextField('From:', _fromCity, hint: 'Starting point'),
                           _buildTextField('To:', _toCity, hint: 'Destination point'),
+                          _buildTextField('Phone:', _phone, hint: 'Your phone number', type: TextInputType.phone), // Added phone field
                           _buildDateField('Date of traveling:', _date, () async {
                             final now = DateTime.now();
                             final d = await showDatePicker(
@@ -82,7 +85,7 @@ class _TravelerScreenState extends State<TravelerScreen> {
                       const SizedBox(height: 20),
                       _buildUpdateButton(),
                       const SizedBox(height: 20),
-                      _PackagesList(fromCityCtrl: _fromCity, toCityCtrl: _toCity),
+                      _PackagesList(fromCityCtrl: _fromCity, toCityCtrl: _toCity, phoneCtrl: _phone), // Pass phone controller
                     ],
                   ),
                 ),
@@ -274,13 +277,14 @@ class _TravelerScreenState extends State<TravelerScreen> {
     if (!_formKey.currentState!.validate() || _date == null) return;
 
     final uid = FirebaseAuth.instance.currentUser!.uid;
-    final user = FirebaseAuth.instance.currentUser;
-    final travelerName = user?.displayName ?? 'Traveler';
+    final user = await FirebaseFirestore.instance.collection('users').doc(uid).get();
+    final travelerName = user.data()?['username'] ?? 'Traveler';
 
     final traveler = Traveler(
       id: uid,
       travelerUid: uid,
       travelerName: travelerName,
+      phone: _phone.text.trim(),
       fromCity: _fromCity.text.trim(),
       toCity: _toCity.text.trim(),
       travelDate: _date!,
@@ -301,25 +305,53 @@ class _TravelerScreenState extends State<TravelerScreen> {
   }
 }
 
-class _PackagesList extends StatelessWidget {
+class _PackagesList extends StatefulWidget {
   final TextEditingController fromCityCtrl;
   final TextEditingController toCityCtrl;
-  const _PackagesList({required this.fromCityCtrl, required this.toCityCtrl});
+  final TextEditingController phoneCtrl;
+  const _PackagesList({required this.fromCityCtrl, required this.toCityCtrl, required this.phoneCtrl});
+
+  @override
+  State<_PackagesList> createState() => _PackagesListState();
+}
+
+class _PackagesListState extends State<_PackagesList> {
+  List<String> _blockedUsers = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadBlockedUsers();
+  }
+
+  Future<void> _loadBlockedUsers() async {
+    final currentUserUid = FirebaseAuth.instance.currentUser!.uid;
+    final profileDoc = await FirebaseFirestore.instance.collection('profiles').doc(currentUserUid).get();
+    if (profileDoc.exists) {
+      setState(() {
+        _blockedUsers = List<String>.from(profileDoc.data()!['blockedUsers'] ?? []);
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final from = fromCityCtrl.text.trim();
-    final to = toCityCtrl.text.trim();
+    final from = widget.fromCityCtrl.text.trim();
+    final to = widget.toCityCtrl.text.trim();
 
     if (from.isEmpty || to.isEmpty) {
       return const SizedBox();
     }
 
-    final q = FirebaseFirestore.instance
+    Query q = FirebaseFirestore.instance
         .collection('parcels')
         .where('pickupCity', isEqualTo: from)
         .where('destCity', isEqualTo: to)
         .where('status', isEqualTo: 'posted');
+
+    if (_blockedUsers.isNotEmpty) {
+      q = q.where('createdByUid', whereNotIn: _blockedUsers);
+    }
 
     return StreamBuilder<QuerySnapshot>(
       stream: q.snapshots(),
@@ -356,9 +388,31 @@ class _PackagesList extends StatelessWidget {
                     trailing: TextButton(
                       child: const Text('Select'),
                       onPressed: () async {
+                        final senderUid = d['createdByUid'];
+                        final senderProfileDoc = await FirebaseFirestore.instance.collection('profiles').doc(senderUid).get();
+                        if (senderProfileDoc.exists) {
+                          final blockedUsers = List<String>.from(senderProfileDoc.data()!['blockedUsers'] ?? []);
+                          if (blockedUsers.contains(FirebaseAuth.instance.currentUser!.uid)) {
+                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                              content: Text('You cannot select this package as the sender has blocked you.'),
+                              backgroundColor: Colors.red,
+                            ));
+                            return;
+                          }
+                        }
+
                         final uid = FirebaseAuth.instance.currentUser!.uid;
-                        final user = FirebaseAuth.instance.currentUser;
-                        final travelerName = user?.displayName ?? 'Traveler';
+                        final user = await FirebaseFirestore.instance.collection('users').doc(uid).get();
+                        final travelerName = user.data()?['username'] ?? 'Traveler';
+                        final travelerPhone = widget.phoneCtrl.text.trim();
+
+                        if (travelerPhone.isEmpty) {
+                          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                            content: Text('Please enter your phone number before selecting a package.'),
+                            backgroundColor: Colors.red,
+                          ));
+                          return;
+                        }
 
                         await FirebaseFirestore.instance
                             .collection('parcels')
@@ -366,6 +420,7 @@ class _PackagesList extends StatelessWidget {
                             .update({
                           'assignedTravelerUid': uid,
                           'assignedTravelerName': travelerName,
+                          'assignedTravelerPhone': travelerPhone,
                           'status': 'selected',
                           'updatedAt': FieldValue.serverTimestamp(),
                         });

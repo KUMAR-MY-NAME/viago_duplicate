@@ -1,10 +1,25 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
-// ignore: unused_import
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:packmate/screens/chat_screen.dart';
+import 'package:packmate/services/firestore_service.dart';
+import 'package:packmate/services/storage_service.dart';
+import 'package:packmate/services/pricing.dart'; // Added
+import 'package:packmate/services/wallet_service.dart'; // Added
 import 'otp_confirm_screen.dart';
 import 'otp_delivery_screen.dart';
+import 'package:packmate/screens/receiver_payment_screen.dart'; // Added
+import 'package:packmate/widgets/parcel_status_bar.dart'; // Added
 
-class PackageDetailScreen extends StatelessWidget {
+import 'package:flutter_sound/flutter_sound.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:packmate/models/report.dart';
+import 'package:packmate/screens/leave_review_screen.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:firebase_auth/firebase_auth.dart'; // Added for FirebaseAuth.instance.currentUser
+
+class PackageDetailScreen extends StatefulWidget {
   final String parcelId;
   final String role;
   final Map<String, dynamic> parcel;
@@ -17,54 +32,692 @@ class PackageDetailScreen extends StatelessWidget {
   });
 
   @override
+  State<PackageDetailScreen> createState() => _PackageDetailScreenState();
+}
+
+class _PackageDetailScreenState extends State<PackageDetailScreen> {
+  final FlutterSoundRecorder _recorder = FlutterSoundRecorder();
+  final FlutterSoundPlayer _player = FlutterSoundPlayer();
+  final StorageService _storageService = StorageService();
+  final FirestoreService _firestoreService = FirestoreService();
+  late final WalletService _walletService; // Initialized here
+
+  bool _isRecording = false;
+  bool _isPlaying = false;
+  String? _filePath;
+
+  @override
+  void initState() {
+    super.initState();
+    _initRecorder();
+    _initPlayer();
+    final currentUser = FirebaseAuth.instance.currentUser;
+    if (currentUser != null) {
+      _walletService = WalletService(currentUser.uid);
+    }
+  }
+
+  @override
+  void dispose() {
+    _recorder.closeRecorder();
+    _player.closePlayer();
+    super.dispose();
+  }
+
+  Future<void> _initRecorder() async {
+    await _recorder.openRecorder();
+  }
+
+  Future<void> _initPlayer() async {
+    await _player.openPlayer();
+  }
+
+  Future<void> _startRecording() async {
+    final status = await Permission.microphone.request();
+    if (status != PermissionStatus.granted) {
+      throw RecordingPermissionException('Microphone permission not granted');
+    }
+
+    final tempDir = await getTemporaryDirectory();
+    _filePath = '${tempDir.path}/flutter_sound.aac';
+    await _recorder.startRecorder(toFile: _filePath);
+    setState(() {
+      _isRecording = true;
+    });
+  }
+
+  Future<void> _stopRecording() async {
+    await _recorder.stopRecorder();
+    setState(() {
+      _isRecording = false;
+    });
+    _uploadVoiceNote();
+  }
+
+  Future<void> _uploadVoiceNote() async {
+    if (_filePath == null) return;
+    final downloadUrl =
+        await _storageService.uploadVoiceNote(_filePath!, widget.parcelId);
+    await _firestoreService
+        .updateParcel(widget.parcelId, {'voiceNoteUrl': downloadUrl});
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Voice note uploaded!')),
+    );
+  }
+
+  Future<void> _playVoiceNote() async {
+    if (widget.parcel['voiceNoteUrl'] == null) return;
+    await _player.startPlayer(
+      fromURI: widget.parcel['voiceNoteUrl'],
+      whenFinished: () {
+        setState(() {
+          _isPlaying = false;
+        });
+      },
+    );
+    setState(() {
+      _isPlaying = true;
+    });
+  }
+
+  Future<void> _stopPlaying() async {
+    await _player.stopPlayer();
+    setState(() {
+      _isPlaying = false;
+    });
+  }
+
+  Future<void> _makePhoneCall(String phoneNumber) async {
+    final Uri launchUri = Uri(
+      scheme: 'tel',
+      path: phoneNumber,
+    );
+    if (await canLaunchUrl(launchUri)) {
+      await launchUrl(launchUri);
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not launch phone call to $phoneNumber')),
+      );
+    }
+  }
+
+  void _chatWith(String otherUserId, String otherUserName) {
+    final currentUserId = _firestoreService.uid;
+    final chatRoomId = _firestoreService.getChatRoomId(
+        widget.parcelId, currentUserId, otherUserId);
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ChatScreen(
+          chatRoomId: chatRoomId,
+          recipientName: otherUserName,
+        ),
+      ),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final isSender = widget.role == 'sender';
+    final isTraveler = widget.role == 'traveler';
+    final isReceiver = widget.role == 'receiver';
+
+    final senderId = widget.parcel['createdByUid'];
+    final travelerId = widget.parcel['assignedTravelerUid'];
+    final receiverId = widget.parcel['receiverUid'];
+
+    final senderName = widget.parcel['senderName'] ?? 'Sender';
+    final travelerName = widget.parcel['assignedTravelerName'] ?? 'Traveler';
+    final receiverName = widget.parcel['receiverName'] ?? 'Receiver';
+
     return Scaffold(
-      appBar: AppBar(title: Text("Package #${parcel['id']}")),
+      appBar: AppBar(title: Text("Package #${widget.parcel['id']}")),
       body: Padding(
         padding: const EdgeInsets.all(16),
         child: ListView(
           children: [
             Text(
-              'Contents: ${parcel['contents']}',
+              'Contents: ${widget.parcel['contents']}',
               style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 8),
-            Text('Sender: ${parcel['senderName']} (${parcel['senderPhone']})'),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('Sender: $senderName (${widget.parcel['senderPhone']})'),
+                if (isTraveler || isReceiver)
+                  IconButton(
+                    icon: const Icon(Icons.phone),
+                    onPressed: () =>
+                        _makePhoneCall(widget.parcel['senderPhone']),
+                  ),
+              ],
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                    'Receiver: $receiverName (${widget.parcel['receiverPhone']})'),
+                if (isSender || isTraveler)
+                  IconButton(
+                    icon: const Icon(Icons.phone),
+                    onPressed: () =>
+                        _makePhoneCall(widget.parcel['receiverPhone']),
+                  ),
+              ],
+            ),
+            if (travelerId != null)
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                      'Traveler: $travelerName (${widget.parcel['assignedTravelerPhone'] ?? ''})'),
+                  if ((isSender || isReceiver) &&
+                      widget.parcel['assignedTravelerPhone'] != null)
+                    IconButton(
+                      icon: const Icon(Icons.phone),
+                      onPressed: () => _makePhoneCall(
+                          widget.parcel['assignedTravelerPhone']),
+                    ),
+                ],
+              ),
             Text(
-                'Receiver: ${parcel['receiverName']} (${parcel['receiverPhone']})'),
-            Text(
-                'Pickup: ${parcel['pickupCity']} → Destination: ${parcel['destCity']}'),
-            Text('Price: ₹${parcel['price']}'),
-            Text('Status: ${parcel['status']}'),
+                'Pickup: ${widget.parcel['pickupCity']} → Destination: ${widget.parcel['destCity']}'),
+            Text('Price: ₹${widget.parcel['price']}'),
+            Text('Status: ${widget.parcel['status']}'),
             const Divider(height: 24),
-            if (role == 'traveler') ...[
+
+            // Parcel Status Bar
+            ParcelStatusBar(currentStatus: widget.parcel['status']),
+            const Divider(height: 24),
+
+            // Voice Note UI
+            if (isSender) _buildVoiceNoteRecorder(),
+            if (isTraveler && widget.parcel['voiceNoteUrl'] != null)
+              _buildVoiceNotePlayer(),
+
+            // Communications
+            const Text('Communications',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 8),
+            if (isSender && travelerId != null)
+              ElevatedButton(
+                onPressed: () => _chatWith(travelerId, travelerName),
+                child: const Text('Chat with Traveler'),
+              ),
+            if (isTraveler) ...[
+              ElevatedButton(
+                onPressed: () => _chatWith(senderId, senderName),
+                child: const Text('Chat with Sender'),
+              ),
+              ElevatedButton(
+                onPressed: receiverId != null
+                    ? () => _chatWith(receiverId, receiverName)
+                    : null,
+                child: const Text('Chat with Receiver'),
+              ),
+            ],
+            if (isReceiver && travelerId != null)
+              ElevatedButton(
+                onPressed: () => _chatWith(travelerId, travelerName),
+                child: const Text('Chat with Traveler'),
+              ),
+
+            const Divider(height: 24),
+
+            // Review Button
+            _buildReviewButton(context),
+
+            const SizedBox(height: 16),
+
+            // Report Buttons
+            _buildReportButtons(context),
+
+            const SizedBox(height: 16),
+
+            // Block Buttons
+            _buildBlockButtons(context),
+
+            const SizedBox(height: 16),
+
+            // Cancel Button
+            _buildCancelButton(context),
+
+            if (widget.role == 'traveler') ...[
               ElevatedButton(
                 onPressed: () {
                   Navigator.push(
                     context,
                     MaterialPageRoute(
-                      builder: (_) => OtpConfirmScreen(parcelId: parcelId),
+                      builder: (_) =>
+                          OtpConfirmScreen(parcelId: widget.parcelId),
                     ),
                   );
                 },
                 child: const Text("Confirm Order (OTP from Sender)"),
               ),
               const SizedBox(height: 12),
-              ElevatedButton(
-                onPressed: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => OtpDeliveryScreen(parcelId: parcelId),
-                    ),
-                  );
-                },
-                child: const Text("Delivery Order (OTP)"),
-              ),
+              // Conditional button for Delivery OTP / Receiver Payment
+              if (widget.parcel['paymentStatus'] == 'paid')
+                ElevatedButton(
+                  onPressed: () async {
+                    // Payment already done by sender, proceed to OTP
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) =>
+                            OtpDeliveryScreen(parcelId: widget.parcelId),
+                      ),
+                    );
+                  },
+                  child: const Text("Send OTP for Delivery"),
+                )
+              else if (widget.parcel['paymentStatus'] == 'pending_on_delivery')
+                ElevatedButton(
+                  onPressed: () {
+                    // Navigate to ReceiverPaymentScreen
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => ReceiverPaymentScreen(
+                          parcelId: widget.parcelId,
+                          receiverUid: widget.parcel['receiverUid'],
+                          senderUid: widget.parcel['createdByUid'],
+                          amount: (widget.parcel['price'] ?? 0.0).toDouble(),
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text("Request Payment from Receiver"),
+                )
+              else // paymentStatus is 'unpaid' or other, meaning sender needs to pay
+                ElevatedButton(
+                  onPressed: () async {
+                    final senderUid = widget.parcel['createdByUid'];
+                    final travelerUid = _firestoreService.uid;
+                    final packagePrice =
+                        (widget.parcel['price'] ?? 0.0).toDouble();
+
+                    if (packagePrice <= 0) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                            content: Text(
+                                'Package price is not valid for payment.')),
+                      );
+                      return;
+                    }
+
+                    final platformFee = Pricing.getPlatformFee(packagePrice);
+
+                    // Perform payment from sender to traveler/platform
+                    final paymentSuccess =
+                        await _walletService.processParcelPayment(
+                      senderUid,
+                      travelerUid,
+                      packagePrice,
+                      widget.parcelId,
+                      platformFee,
+                    );
+
+                    if (paymentSuccess) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                            content:
+                                Text('Payment successful! Proceeding to OTP.')),
+                      );
+                      // Update parcel payment status to paid
+                      await FirebaseFirestore.instance
+                          .collection('parcels')
+                          .doc(widget.parcelId)
+                          .update({
+                        'paymentStatus': 'paid',
+                        'updatedAt': FieldValue.serverTimestamp(),
+                      });
+                      // Then navigate to OTP screen
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) =>
+                              OtpDeliveryScreen(parcelId: widget.parcelId),
+                        ),
+                      );
+                    } else {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                            content: Text(
+                                'Payment failed. Sender might have insufficient balance.')),
+                      );
+                    }
+                  },
+                  child: const Text("Process Payment (Sender) & Send OTP"),
+                ),
             ]
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildVoiceNoteRecorder() {
+    return Column(
+      children: [
+        ElevatedButton.icon(
+          onPressed: _isRecording ? _stopRecording : _startRecording,
+          icon: Icon(_isRecording ? Icons.stop : Icons.mic),
+          label: Text(_isRecording ? 'Stop Recording' : 'Record Voice Note'),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: _isRecording ? Colors.red : null,
+          ),
+        ),
+        if (_isRecording)
+          const Padding(
+            padding: EdgeInsets.all(8.0),
+            child: Text('Recording...'),
+          ),
+        const SizedBox(height: 12),
+      ],
+    );
+  }
+
+  Widget _buildVoiceNotePlayer() {
+    return Column(
+      children: [
+        ElevatedButton.icon(
+          onPressed: _isPlaying ? _stopPlaying : _playVoiceNote,
+          icon: Icon(_isPlaying ? Icons.stop : Icons.play_arrow),
+          label: const Text('Play Voice Note'),
+        ),
+        if (_isPlaying)
+          const Padding(
+            padding: EdgeInsets.all(8.0),
+            child: Text('Playing...'),
+          ),
+        const SizedBox(height: 12),
+      ],
+    );
+  }
+
+  Widget _buildReviewButton(BuildContext context) {
+    final parcel = widget.parcel;
+    final role = widget.role;
+    final currentUserUid = _firestoreService.uid;
+    final isDelivered = parcel['status'] == 'delivered';
+
+    if (!isDelivered) {
+      return const SizedBox.shrink();
+    }
+
+    final reviewsGiven = parcel['reviewsGiven'] as Map<String, dynamic>? ?? {};
+    final hasUserReviewed = reviewsGiven[currentUserUid] == true;
+
+    if (hasUserReviewed) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 8.0),
+        child: Text('You have already reviewed this delivery.',
+            style: TextStyle(fontStyle: FontStyle.italic)),
+      );
+    }
+
+    String? toUid;
+    String toRole = '';
+    if (role == 'sender') {
+      toUid = parcel['assignedTravelerUid'];
+      toRole = 'traveler';
+    } else if (role == 'traveler') {
+      toUid = parcel['createdByUid'];
+      toRole = 'sender';
+    }
+
+    if (toUid == null) {
+      return const SizedBox.shrink();
+    }
+
+    return ElevatedButton.icon(
+      onPressed: () {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => LeaveReviewScreen(
+              parcelId: widget.parcelId,
+              fromUid: currentUserUid,
+              toUid: toUid!,
+              role: role,
+            ),
+          ),
+        );
+      },
+      icon: const Icon(Icons.star),
+      label: Text('Rate and Review $toRole'),
+    );
+  }
+
+  void _showReportDialog(String reportedUid) {
+    final reportController = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: const Text('Report User'),
+          content: TextFormField(
+            controller: reportController,
+            decoration:
+                const InputDecoration(hintText: 'Reason for reporting...'),
+            maxLines: 3,
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                if (reportController.text.trim().isEmpty) {
+                  return;
+                }
+                final reportRef =
+                    FirebaseFirestore.instance.collection('reports').doc();
+                final report = Report(
+                  id: reportRef.id,
+                  reason: reportController.text.trim(),
+                  reportedByUid: _firestoreService.uid,
+                  reportedUid: reportedUid,
+                  parcelId: widget.parcelId,
+                  createdAt: DateTime.now(),
+                );
+                await reportRef.set(report.toMap());
+                Navigator.of(context).pop();
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Report submitted.')),
+                );
+              },
+              child: const Text('Submit'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildReportButtons(BuildContext context) {
+    final role = widget.role;
+    final parcel = widget.parcel;
+    List<Widget> buttons = [];
+
+    if (role == 'sender') {
+      final travelerUid = parcel['assignedTravelerUid'];
+      if (travelerUid != null) {
+        buttons.add(
+          ElevatedButton(
+            onPressed: () => _showReportDialog(travelerUid),
+            child: const Text('Report Traveler'),
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+          ),
+        );
+      }
+    } else if (role == 'traveler') {
+      final senderUid = parcel['createdByUid'];
+      final receiverUid = parcel['receiverUid'];
+      buttons.add(
+        ElevatedButton(
+          onPressed: () => _showReportDialog(senderUid),
+          child: const Text('Report Sender'),
+          style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+        ),
+      );
+      if (receiverUid != null) {
+        buttons.add(
+          ElevatedButton(
+            onPressed: () => _showReportDialog(receiverUid),
+            child: const Text('Report Receiver'),
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+          ),
+        );
+      }
+    } else if (role == 'receiver') {
+      final travelerUid = parcel['assignedTravelerUid'];
+      if (travelerUid != null) {
+        buttons.add(
+          ElevatedButton(
+            onPressed: () => _showReportDialog(travelerUid),
+            child: const Text('Report Traveler'),
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+          ),
+        );
+      }
+    }
+
+    return Column(children: buttons);
+  }
+
+  void _showBlockDialog(String blockedUid, String blockedUserName) {
+    showDialog(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: Text('Block $blockedUserName?'),
+          content: const Text(
+              'They will not be able to see your packages, and you will not see theirs.'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                final currentUserUid = _firestoreService.uid;
+                final profileRef = FirebaseFirestore.instance
+                    .collection('profiles')
+                    .doc(currentUserUid);
+                await profileRef.update({
+                  'blockedUsers': FieldValue.arrayUnion([blockedUid])
+                });
+                Navigator.of(context).pop();
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('$blockedUserName has been blocked.')),
+                );
+              },
+              child: const Text('Block'),
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildBlockButtons(BuildContext context) {
+    final role = widget.role;
+    final parcel = widget.parcel;
+    List<Widget> buttons = [];
+
+    if (role == 'sender') {
+      final travelerUid = parcel['assignedTravelerUid'];
+      final travelerName = parcel['assignedTravelerName'] ?? 'Traveler';
+      if (travelerUid != null) {
+        buttons.add(
+          ElevatedButton(
+            onPressed: () => _showBlockDialog(travelerUid, travelerName),
+            child: const Text('Block Traveler'),
+          ),
+        );
+      }
+    } else if (role == 'traveler') {
+      final senderUid = parcel['createdByUid'];
+      final senderName = parcel['senderName'] ?? 'Sender';
+      buttons.add(
+        ElevatedButton(
+          onPressed: () => _showBlockDialog(senderUid, senderName),
+          child: const Text('Block Sender'),
+        ),
+      );
+    }
+
+    return Column(children: buttons);
+  }
+
+  Widget _buildCancelButton(BuildContext context) {
+    final parcel = widget.parcel;
+    final isSender = widget.role == 'sender';
+    final isCancellable =
+        parcel['status'] != 'delivered' && parcel['status'] != 'canceled';
+
+    if (!isSender || !isCancellable) {
+      return const SizedBox.shrink();
+    }
+
+    return ElevatedButton(
+      onPressed: () async {
+        final confirm = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Cancel Parcel?'),
+            content: const Text(
+                'Are you sure you want to cancel this parcel? This action cannot be undone.'),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.of(context).pop(false),
+                  child: const Text('No')),
+              ElevatedButton(
+                  onPressed: () => Navigator.of(context).pop(true),
+                  child: const Text('Yes, Cancel')),
+            ],
+          ),
+        );
+
+        if (confirm == true) {
+          // Update parcel status to canceled
+          await FirebaseFirestore.instance
+              .collection('parcels')
+              .doc(widget.parcelId)
+              .update({
+            'status': 'canceled',
+            'updatedAt': FieldValue.serverTimestamp(),
+          });
+
+          // Check if payment was already processed and refund
+          // Assuming payment is processed when status becomes 'confirmed' or 'selected'
+          final packagePrice = (parcel['price'] ?? 0.0).toDouble();
+          final senderUid = parcel['createdByUid'];
+
+          if (parcel['status'] == 'confirmed' ||
+              parcel['status'] == 'selected') {
+            await _walletService.refundMoney(
+                senderUid, packagePrice, widget.parcelId);
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                  content: Text(
+                      'Parcel canceled and ₹${packagePrice.toStringAsFixed(2)} refunded to your wallet.')),
+            );
+          } else {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Parcel canceled.')),
+            );
+          }
+          Navigator.of(context).pop(); // Pop PackageDetailScreen
+        }
+      },
+      style: ElevatedButton.styleFrom(backgroundColor: Colors.orange),
+      child: const Text('Cancel Parcel'),
     );
   }
 }

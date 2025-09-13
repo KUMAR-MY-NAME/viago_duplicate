@@ -181,4 +181,31 @@ class FirestoreService {
     }
     return false;
   }
+
+  /// ---------------- CHAT -----------------
+
+  String getChatRoomId(String parcelId, String user1, String user2) {
+    if (user1.hashCode <= user2.hashCode) {
+      return '$parcelId\_$user1\_$user2';
+    } else {
+      return '$parcelId\_$user2\_$user1';
+    }
+  }
+
+  Future<void> sendMessage(String chatRoomId, String text, String senderId) async {
+    await _db.collection('chats').doc(chatRoomId).collection('messages').add({
+      'text': text,
+      'senderId': senderId,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  Stream<QuerySnapshot> streamMessages(String chatRoomId) {
+    return _db
+        .collection('chats')
+        .doc(chatRoomId)
+        .collection('messages')
+        .orderBy('createdAt', descending: true)
+        .snapshots();
+  }
 }

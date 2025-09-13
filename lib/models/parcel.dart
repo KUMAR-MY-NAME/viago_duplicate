@@ -43,8 +43,7 @@ class Parcel {
   double price;
 
   // Workflow
-  String
-      status; // posted | selected | confirmed | in_transit | delivered | canceled
+    String status; // posted | selected | confirmed | in_transit | delivered | canceled
   String? assignedTravelerUid;
   String? assignedTravelerName;
   String confirmationWho; // 'sender' or 'receiver'
@@ -54,6 +53,8 @@ class Parcel {
   // OTP helper: stores last pending otp for confirm/delivery
   Map<String, dynamic>?
       pendingOtp; // { 'type': 'confirm'|'delivery', 'code': '123456', 'toUid': 'uid' }
+
+  String paymentStatus; // 'unpaid' | 'paid' | 'pending_on_delivery'
 
   DateTime createdAt;
   DateTime updatedAt;
@@ -95,6 +96,7 @@ class Parcel {
     required this.confirmationWho,
     this.trackedReceiverUid,
     this.pendingOtp,
+    required this.paymentStatus,
     required this.createdAt,
     required this.updatedAt,
   });
@@ -141,6 +143,7 @@ class Parcel {
       pendingOtp: d['pendingOtp'] != null
           ? Map<String, dynamic>.from(d['pendingOtp'])
           : null,
+      paymentStatus: d['paymentStatus'] ?? 'unpaid',
       createdAt: (d['createdAt'] as Timestamp).toDate(),
       updatedAt: (d['updatedAt'] as Timestamp).toDate(),
     );
@@ -182,7 +185,9 @@ class Parcel {
         'confirmationWho': confirmationWho,
         'trackedReceiverUid': trackedReceiverUid,
         'pendingOtp': pendingOtp,
+        'paymentStatus': paymentStatus,
         'createdAt': Timestamp.fromDate(createdAt),
         'updatedAt': Timestamp.fromDate(updatedAt),
       }..removeWhere((k, v) => v == null);
+  
 }
